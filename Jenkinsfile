@@ -1,46 +1,68 @@
 pipeline {
     agent any
-
+    options { timestamps(); disableConcurrentBuilds() }
     environment {
-        APP_NAME = "node-app"
+        APP_NAME = 'node-app'
+        DOCKERHUB_CREDENTIALS = 'dockerhub-creds'
     }
-
     stages {
-
-        stage('Install Dependencies') {
+        stage('Checkout') {
+            steps { checkout scm }
+        }
+        stage('Install & Test') {
             steps {
-                bat 'npm install'
+                sh 'npm install --no-audit --no-fund'
+                sh 'npm test'
             }
         }
-
         stage('Build Docker Image') {
             steps {
-                bat 'docker build -t node-app .'
+                script {
+                    env.IMAGE_TAG = "${env.BUILD_NUMBER}"
+                    env.IMAGE_NAME = "${env.DOCKERHUB_USERNAME}/${env.APP_NAME}:${env.IMAGE_TAG}"
+                }
+                sh 'docker build -t "$IMAGE_NAME" .'
             }
         }
-
-        stage('Deploy to Kubernetes') {
+        stage('Push Image') {
             steps {
-                bat 'kubectl apply -f deployment.yaml'
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-creds', usernameVariable: 'DH_USER', passwordVariable: 'DH_TOKEN')]) {
+                    sh '''
+                        echo "$DH_TOKEN" | docker login -u "$DH_USER" --password-stdin
+                        docker push "$IMAGE_NAME"
+                        docker logout
+                    '''
+                }
             }
         }
-
-        stage('Verify') {
+        stage('Deploy with Terraform') {
             steps {
-                bat 'kubectl get pods'
+                withCredentials([file(credentialsId: 'kubeconfig', variable: 'KUBECONFIG_FILE')]) {
+                    sh '''
+                        export KUBECONFIG="$KUBECONFIG_FILE"
+                        terraform -chdir=terraform init -input=false
+                        terraform -chdir=terraform apply -input=false -auto-approve \
+                          -var="image=$IMAGE_NAME" \
+                          -var="kubeconfig_path=$KUBECONFIG_FILE"
+                    '''
+                }
             }
         }
-    
-	stage('Test Kubernetes') {
-    	    steps {
-        	bat 'kubectl get nodes'
-    	    }
-	}
+        stage('Verify Deployment') {
+            steps {
+                withCredentials([file(credentialsId: 'kubeconfig', variable: 'KUBECONFIG_FILE')]) {
+                    sh '''
+                        export KUBECONFIG="$KUBECONFIG_FILE"
+                        kubectl rollout status deployment/node-app -n node-app --timeout=120s
+                        kubectl get pods,svc -n node-app
+                    '''
+                }
+            }
+        }
     }
     post {
-        failure {
-            echo 'Rollback triggered'
-            bat 'kubectl rollout undo deployment node-app'
-        }
+        always { archiveArtifacts artifacts: 'terraform/*.tf', allowEmptyArchive: true }
+        success { echo 'CI/CD pipeline completed successfully.' }
+        failure { echo 'Pipeline failed. Review the stage logs before retrying.' }
     }
 }
