@@ -1,0 +1,9 @@
+node_modules/
+.env
+.kube/
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+*.log
+.DS_Store
